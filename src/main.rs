@@ -139,9 +139,9 @@ fn phase_of(s: &Session) -> Phase {
 
 /// (title, subtitle, body) for each live session that was working at the last refresh and now
 /// needs you.
-fn notifications(before: &std::collections::HashMap<String, Phase>, sessions: &[Session]) -> Vec<(String, String, String)> {
+fn notifications(before: &std::collections::HashMap<String, Phase>, sessions: &[Session], settings: &settings::Settings) -> Vec<(String, String, String)> {
     let mut out = Vec::new();
-    for s in sessions.iter().filter(|s| s.live()) {
+    for s in sessions.iter().filter(|s| s.live() && !settings.hides(s.tool.label())) {
         if before.get(&s.key).copied() != Some(Phase::Busy) {
             continue;
         }
@@ -807,7 +807,7 @@ impl App {
             self.snap.sessions.iter().filter(|s| s.live()).map(|s| (s.key.clone(), phase_of(s))).collect();
         let enabled = self.watching || (self.settings.notify && !watch::running());
         if let (Some(before), true) = (&self.phases, enabled) {
-            for (title, subtitle, body) in notifications(before, &self.snap.sessions) {
+            for (title, subtitle, body) in notifications(before, &self.snap.sessions, &self.settings) {
                 notify(&title, &subtitle, &body);
             }
         }
@@ -2106,7 +2106,11 @@ mod notify_tests {
             snap.sessions.iter().filter(|s| s.live()).map(|s| (s.key.clone(), Phase::Busy)).collect();
         let claude = snap.sessions.iter().position(|s| s.title() == "Add rate limiting to the public API").unwrap();
         snap.sessions[claude].awaiting_approval = true;
-        let got = notifications(&before, &snap.sessions);
+        let settings = settings::Settings::default();
+        let got = notifications(&before, &snap.sessions, &settings);
+        let filtered = notifications(&before, &snap.sessions, &settings::Settings::parse("hide=claude"));
+        assert!(filtered.iter().all(|(_, subtitle, _)| !subtitle.starts_with("claude")));
+        assert!(filtered.iter().any(|(_, _, title)| title == "Fix flaky checkout test"));
         let titles: Vec<(&str, &str)> = got.iter().map(|(t, _, b)| (t.as_str(), b.as_str())).collect();
         assert!(titles.contains(&("Waiting for you", "Fix flaky checkout test")), "{titles:?}");
         assert!(titles.contains(&("Approve Edit?", "Add rate limiting to the public API")), "{titles:?}");
@@ -2116,6 +2120,6 @@ mod notify_tests {
         // a session that was already idle doesn't notify again
         let idle_before: std::collections::HashMap<String, Phase> =
             snap.sessions.iter().filter(|s| s.live()).map(|s| (s.key.clone(), Phase::NeedsYou)).collect();
-        assert!(notifications(&idle_before, &snap.sessions).is_empty());
+        assert!(notifications(&idle_before, &snap.sessions, &settings).is_empty());
     }
 }
