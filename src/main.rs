@@ -394,6 +394,9 @@ impl App {
 
     /// `y` then a key: copy part of the selected session.
     fn copy_part(&mut self, key: char) {
+        if self.demo {
+            return self.flash("Unavailable in demo mode", false);
+        }
         let Some(s) = self.selected_session() else { return self.flash("Select a session first", true) };
         let (what, text) = match key {
             'r' => match resume::plan(s, self.hosts.get(&s.key).map(String::as_str)) {
@@ -420,6 +423,9 @@ impl App {
 
     /// `N`: ask which agent to start in the selected session's folder.
     fn ask_start(&mut self) {
+        if self.demo {
+            return self.flash("Unavailable in demo mode", false);
+        }
         let (cwd, host) = match self.selected_session() {
             Some(s) if !s.t.cwd.is_empty() => (s.t.cwd.clone(), self.hosts.get(&s.key).cloned().or(s.host.clone())),
             _ => (std::env::var("HOME").unwrap_or_default(), None),
@@ -462,6 +468,9 @@ impl App {
     /// The answer to `x`: `i` interrupt the turn (Esc), `k` end the session.
     fn stop(&mut self, how: char) {
         let Some((pid, title, tty, app)) = self.stopping.take() else { return };
+        if self.demo {
+            return self.flash("Demo: nothing was stopped", false);
+        }
         let tx = self.focus_tx.clone();
         match (how, tty) {
             ('i', Some(tty)) => {
@@ -512,6 +521,9 @@ impl App {
 
     /// `o` in Ports: open http://localhost:<port> in the browser.
     fn open_port(&mut self) {
+        if self.demo {
+            return self.flash("Unavailable in demo mode", false);
+        }
         let Some(RowRef::Port(i)) = self.selected() else { return };
         let url = self.snap.ports[*i].url();
         match std::process::Command::new("open").arg(&url).status() {
@@ -522,6 +534,9 @@ impl App {
 
     /// `e`: write the selected session's conversation to ~/Downloads as Markdown.
     fn export_session(&mut self) {
+        if self.demo {
+            return self.flash("Unavailable in demo mode", false);
+        }
         let Some(s) = self.selected_session() else { return self.flash("Select a session first", true) };
         if s.path.as_os_str().is_empty() {
             return self.flash("No transcript for this session", true);
@@ -538,6 +553,9 @@ impl App {
 
     /// `v`: open the selected session's (or sub-agent's) whole conversation.
     pub fn open_convo(&mut self) {
+        if self.demo {
+            return self.flash("Unavailable in demo mode", false);
+        }
         let (title, tool, path, sidechain) = match self.selected() {
             Some(RowRef::Session(i)) => {
                 let s = &self.snap.sessions[*i];
@@ -932,6 +950,9 @@ impl App {
 
     /// Enter: bring the selected session's (or terminal's) tab to the front.
     fn activate(&mut self) {
+        if self.demo {
+            return self.flash("Unavailable in demo mode", false);
+        }
         let target = match self.selected_target() {
             Ok(t) => t,
             Err(e) => return self.flash(e, true),
@@ -1268,12 +1289,20 @@ fn run(term: &mut DefaultTerminal, mut app: App) -> std::io::Result<()> {
                         app.settings.light = !app.settings.light;
                         ui::set_light(app.settings.light);
                         let name = if app.settings.light { "Light theme" } else { "Dark theme" };
+                        if app.demo {
+                            app.flash(name, false);
+                            continue;
+                        }
                         match app.settings.save() {
                             Ok(()) => app.flash(name, false),
                             Err(e) => app.flash(format!("{name} (couldn't save it: {e})"), true),
                         }
                     }
                     KeyCode::Char('n') => {
+                        if app.demo {
+                            app.flash("Notifications disabled in demo mode", false);
+                            continue;
+                        }
                         app.settings.notify = !app.settings.notify;
                         let msg = if app.settings.notify {
                             "Notifications on: you'll hear when a session finishes or errors"
@@ -1302,7 +1331,15 @@ fn run(term: &mut DefaultTerminal, mut app: App) -> std::io::Result<()> {
 }
 
 fn main() -> std::io::Result<()> {
-    let mut args = std::env::args().skip(1);
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    // Action flags execute immediately, so check for conflicts in either order.
+    if args.iter().any(|a| a == "--demo")
+        && args.iter().any(|a| matches!(a.as_str(), "--watch" | "--install-service" | "--uninstall-service" | "--focus" | "--interrupt" | "--resume"))
+    {
+        eprintln!("--demo cannot be combined with live actions");
+        std::process::exit(2);
+    }
+    let mut args = args.into_iter();
     let mut dir: Option<PathBuf> = std::env::var_os("PI_CODING_AGENT_DIR").map(PathBuf::from);
     let config = settings::Settings::load();
     if let Some(t) = &config.terminal {
@@ -1905,6 +1942,22 @@ mod search_tests {
                 _ => None,
             })
             .collect()
+    }
+
+    #[test]
+    fn demo_does_not_dispatch_session_actions() {
+        let mut app = demo_app();
+        for key in ['i', 'k'] {
+            app.ask_stop();
+            assert!(app.stopping.is_some());
+            app.stop(key);
+            assert!(app.stopping.is_none());
+            assert_eq!(app.flash.take().unwrap().text, "Demo: nothing was stopped");
+        }
+        app.ask_start();
+        assert!(app.starting.is_none());
+        app.activate();
+        assert_eq!(app.flash.unwrap().text, "Unavailable in demo mode");
     }
 
     #[test]
