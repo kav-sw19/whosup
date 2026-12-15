@@ -863,8 +863,8 @@ impl App {
             .map(|c| (c.clone(), self.project_of(&c)))
             .collect();
         let project = |c: &str| roots.get(c).cloned().unwrap_or_else(|| c.to_string());
-        let sessions: Vec<Session> = self.snap.sessions.iter().filter(|s| !self.settings.hides(s.tool.label())).cloned().collect();
-        self.usage = Some(usage::build(&sessions, &project, data::day_of(data::now_ms()), self.usage_days));
+        let sessions = self.snap.sessions.iter().filter(|s| !self.settings.hides(s.tool.label()));
+        self.usage = Some(usage::build(sessions, &project, data::day_of(data::now_ms()), self.usage_days));
         // the numbers are in: drop the "adding up" message
         if self.flash.as_ref().is_some_and(|f| f.text.ends_with('…') && (f.text.starts_with("Adding up") || f.text.starts_with("Usage over"))) {
             self.flash = None;

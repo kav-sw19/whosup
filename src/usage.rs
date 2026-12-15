@@ -34,14 +34,30 @@ fn add(d: &mut Day, x: &Day) {
     d.est_cost += x.est_cost;
 }
 
-pub fn build(sessions: &[Session], project_of: &dyn Fn(&str) -> String, today: i64, range_days: i64) -> Report {
+fn add_group(groups: &mut HashMap<String, Group>, label: String, sum: Day) {
+    let e = groups.entry(label.clone()).or_insert_with(|| Group { label, ..Group::default() });
+    e.cost += sum.cost;
+    e.tokens += sum.tokens;
+    e.sessions += 1;
+    e.estimated |= sum.estimated;
+}
+
+fn model_label(model: &str) -> String {
+    if model.trim().is_empty() { "unknown".into() } else { crate::ui::short_model(model) }
+}
+
+pub fn build<'a>(sessions: impl IntoIterator<Item = &'a Session>, project_of: &dyn Fn(&str) -> String, today: i64, range_days: i64) -> Report {
     let first = today - range_days + 1;
     let mut per_day: HashMap<i64, Day> = HashMap::new();
     let mut groups: [HashMap<String, Group>; 3] = Default::default();
     let mut count = 0;
     for s in sessions {
         // this session's days in range, plus its sub-agents' spend on the day each started
-        let mut days: Vec<(i64, Day)> = s.t.daily.range(first..=today).map(|(k, v)| (*k, *v)).collect();
+        let mut models = HashMap::<String, Day>::new();
+        for (&day, value) in s.t.daily.range(first..=today) {
+            add(per_day.entry(day).or_default(), value);
+            add(models.entry(model_label(s.t.model.as_deref().unwrap_or_default())).or_default(), value);
+        }
         for a in &s.agents {
             if a.cost > 0.0 || a.tokens > 0 {
                 let Some(at) = a.started.or(a.last_activity) else { continue };
@@ -49,31 +65,25 @@ pub fn build(sessions: &[Session], project_of: &dyn Fn(&str) -> String, today: i
                 if (first..=today).contains(&day) {
                     let est = matches!(a.source, AgentSource::ClaudeTask | AgentSource::CodexAgent);
                     let estimated = est && a.cost > 0.0;
-                    days.push((day, Day { cost: a.cost, tokens: a.tokens, estimated, est_cost: if estimated { a.cost } else { 0.0 } }));
+                    let value = Day { cost: a.cost, tokens: a.tokens, estimated, est_cost: if estimated { a.cost } else { 0.0 } };
+                    add(per_day.entry(day).or_default(), &value);
+                    add(models.entry(model_label(&a.model)).or_default(), &value);
                 }
             }
         }
-        if days.is_empty() {
+        if models.is_empty() {
             continue;
         }
         count += 1;
         let mut sum = Day::default();
-        for (k, v) in &days {
-            add(per_day.entry(*k).or_default(), v);
-            add(&mut sum, v);
+        // Count the parent session once per participating model, including when
+        // several of its sub-agents used the same model.
+        for (label, value) in models {
+            add(&mut sum, &value);
+            add_group(&mut groups[1], label, value);
         }
-        let keys = [
-            s.tool.label().to_string(),
-            crate::ui::short_model(s.t.model.as_deref().unwrap_or("unknown")),
-            crate::ui::home_rel(&project_of(&s.t.cwd)),
-        ];
-        for (g, key) in groups.iter_mut().zip(keys) {
-            let e = g.entry(key.clone()).or_insert_with(|| Group { label: key, ..Group::default() });
-            e.cost += sum.cost;
-            e.tokens += sum.tokens;
-            e.sessions += 1;
-            e.estimated |= sum.estimated;
-        }
+        add_group(&mut groups[0], s.tool.label().to_string(), sum);
+        add_group(&mut groups[2], crate::ui::home_rel(&project_of(&s.t.cwd)), sum);
     }
     let mut r = Report { range_days, sessions: count, ..Report::default() };
     for day in first..=today {
@@ -96,4 +106,35 @@ pub fn build(sessions: &[Session], project_of: &dyn Fn(&str) -> String, today: i
     r.by_model = sorted(&groups[1]);
     r.by_project = sorted(&groups[2]);
     r
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn split_child_spend_without_double_counting_sessions() {
+        let mut s = crate::demo::snapshot().sessions.into_iter().find(|s| !s.agents.is_empty()).unwrap();
+        let mut child = s.agents.remove(0);
+        let now = crate::data::now_ms();
+        let today = day_of(now);
+        s.t.model = Some("parent".into());
+        s.t.daily.clear();
+        s.t.daily.insert(today, Day { cost: 3.0, tokens: 30, ..Day::default() });
+        child.started = Some(now);
+        child.model = "child".into();
+        child.source = AgentSource::ClaudeTask;
+        child.cost = 1.0;
+        child.tokens = 10;
+        s.agents = vec![child.clone(), child];
+        let r = build(&[s], &str::to_string, today, 7);
+        assert_eq!((r.total.cost, r.total.tokens, r.total.est_cost), (5.0, 50, 2.0));
+        assert_eq!((r.sessions, r.by_project[0].cost, r.by_agent[0].tokens), (1, 5.0, 50));
+        assert_eq!(r.by_model.len(), 2);
+        assert_eq!((r.by_model[0].label.as_str(), r.by_model[0].cost), ("parent", 3.0));
+        assert!(!r.by_model[0].estimated);
+        let child = &r.by_model[1];
+        assert_eq!((child.label.as_str(), child.cost, child.tokens, child.sessions), ("child", 2.0, 20, 1));
+        assert!(child.estimated);
+    }
 }
