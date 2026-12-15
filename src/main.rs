@@ -1,6 +1,7 @@
 mod cost;
 mod convo;
 mod data;
+mod refresh;
 mod usage;
 mod watch;
 mod more_agents;
@@ -187,7 +188,6 @@ pub struct App {
     /// the Usage tab: days shown (7, 30 or 90) and the report
     pub usage_days: i64,
     pub usage: Option<usage::Report>,
-    scanner: Scanner,
     snap: Snapshot,
     show_recent: bool,
     hide_finished: bool,
@@ -318,12 +318,6 @@ pub fn port_matches(p: &ports::Port, words: &[String]) -> bool {
 }
 
 impl App {
-    fn new(scanner: Scanner) -> Self {
-        let mut a = Self::new_inner(scanner, false);
-        a.refresh();
-        a
-    }
-
     /// `a`: live → recent → 7 days → all history → live.
     pub fn cycle_history(&mut self) {
         self.history = self.history.next();
@@ -335,8 +329,7 @@ impl App {
         self.rebuild_rows();
     }
 
-    fn new_inner(scanner: Scanner, demo: bool) -> Self {
-        let base_window_ms = scanner.recent_window_ms;
+    fn new_inner(base_window_ms: i64, demo: bool) -> Self {
         let (focus_tx, focus_rx) = mpsc::channel();
         let a = Self {
             view: View::Sessions,
@@ -346,7 +339,6 @@ impl App {
             saved_sel: [None, None, None, None],
             usage_days: 30,
             usage: None,
-            scanner,
             snap: Snapshot { sessions: vec![], orphan_procs: vec![], terminals: vec![], ports: vec![] },
             show_recent: false,
             hide_finished: false,
@@ -753,9 +745,10 @@ impl App {
         self.selected_key = self.state.selected().map(|i| self.rows[i].0.clone());
     }
 
+    #[cfg(test)]
     fn new_demo(scanner: Scanner) -> Self {
-        let mut a = Self::new_inner(scanner, true);
-        a.refresh();
+        let mut a = Self::new_inner(scanner.recent_window_ms, true);
+        a.apply_snapshot(demo::snapshot());
         a
     }
 
@@ -772,15 +765,12 @@ impl App {
         }
     }
 
-    fn refresh(&mut self) {
+    fn apply_snapshot(&mut self, snapshot: Snapshot) {
+        self.snap = snapshot;
         if let Some(v) = self.convo.as_mut() {
             v.reload_if_changed();
         }
-        if self.demo {
-            self.snap = demo::snapshot();
-        } else {
-            self.scanner.recent_window_ms = self.requested_window();
-            self.snap = self.scanner.scan_with_ports(!self.watching);
+        if !self.demo {
             self.remember_hosts();
             self.notify_changes();
         }
@@ -789,6 +779,9 @@ impl App {
         }
         if !self.watching {
             self.rebuild_rows();
+            if self.history == History::All && self.flash.as_ref().is_some_and(|f| f.text == "Loading all history…") {
+                self.flash(format!("All history: {} sessions", self.snap.sessions.len()), false);
+            }
         }
     }
 
@@ -1140,23 +1133,36 @@ fn notify(title: &str, subtitle: &str, body: &str) {
     });
 }
 
-fn run(term: &mut DefaultTerminal, mut app: App) -> std::io::Result<()> {
+fn run(term: &mut DefaultTerminal, mut app: App, mut scanner: Scanner) -> std::io::Result<()> {
     let data_tick = Duration::from_millis(app.settings.refresh_ms);
     let frame = Duration::from_millis(80); // spinner cadence
     let mut last = Instant::now();
+    let mut worker = if app.demo {
+        None
+    } else {
+        app.refresh_soon = true;
+        Some(refresh::Worker::spawn(move |window| {
+            scanner.recent_window_ms = window;
+            scanner.scan()
+        }))
+    };
     loop {
         app.poll_focus();
-        term.draw(|f| ui::draw(f, &mut app))?;
-        if app.refresh_soon {
-            app.refresh_soon = false;
-            app.refresh();
-            if app.history == History::All {
-                let n = app.snap.sessions.len();
-                app.flash(format!("All history: {n} sessions"), false);
+        if let Some(worker) = &mut worker {
+            if let Some(snapshot) = worker.poll(app.requested_window())? {
+                app.apply_snapshot(snapshot);
+                last = Instant::now();
             }
+            if worker.idle() && (app.refresh_soon || last.elapsed() >= data_tick) {
+                worker.request(app.requested_window())?;
+                app.refresh_soon = false;
+            }
+        } else if app.refresh_soon || last.elapsed() >= data_tick {
+            app.refresh_soon = false;
+            app.apply_snapshot(demo::snapshot());
             last = Instant::now();
-            continue;
         }
+        term.draw(|f| ui::draw(f, &mut app))?;
         if event::poll(frame)? {
             if let Event::Key(k) = event::read()? {
                 if k.kind != KeyEventKind::Press {
@@ -1289,7 +1295,7 @@ fn run(term: &mut DefaultTerminal, mut app: App) -> std::io::Result<()> {
                         app.hide_finished = !app.hide_finished;
                         app.rebuild_rows();
                     }
-                    KeyCode::Char('r') => app.refresh(),
+                    KeyCode::Char('r') => app.refresh_soon = true,
                     KeyCode::Char('t') => {
                         app.settings.light = !app.settings.light;
                         ui::set_light(app.settings.light);
@@ -1327,10 +1333,6 @@ fn run(term: &mut DefaultTerminal, mut app: App) -> std::io::Result<()> {
                     _ => {}
                 }
             }
-        }
-        if last.elapsed() >= data_tick {
-            app.refresh();
-            last = Instant::now();
         }
     }
 }
@@ -1462,11 +1464,14 @@ fn main() -> std::io::Result<()> {
         return Ok(());
     }
     if watch_mode {
-        return watch::run(App::new_inner(scanner, false));
+        return watch::run(App::new_inner(scanner.recent_window_ms, false), scanner);
     }
-    let app = if demo { App::new_demo(scanner) } else { App::new(scanner) };
+    let mut app = App::new_inner(scanner.recent_window_ms, demo);
+    if demo {
+        app.apply_snapshot(demo::snapshot());
+    }
     let mut term = ratatui::init();
-    let res = run(&mut term, app);
+    let res = run(&mut term, app, scanner);
     ratatui::restore();
     res
 }
@@ -1488,15 +1493,17 @@ mod render_test {
         let dir = PathBuf::from(std::env::var("HOME").unwrap()).join(".pi/agent");
         ui::set_light(env("WHOSUP_LIGHT").is_some());
         models::load(&dir);
-        let mut app = if env("WHOSUP_DEMO").is_some() {
-            App::new_demo(Scanner::new(dir.clone(), 0))
-        } else {
-            let hours: i64 = env("WHOSUP_WINDOW_H").and_then(|h| h.parse().ok()).unwrap_or(30);
-            App::new(Scanner::new(dir, hours * 3_600_000))
+        let hours: i64 = env("WHOSUP_WINDOW_H").and_then(|h| h.parse().ok()).unwrap_or(30);
+        let mut scanner = Scanner::new(dir, hours * 3_600_000);
+        let mut app = App::new_inner(scanner.recent_window_ms, env("WHOSUP_DEMO").is_some());
+        let mut refresh = |app: &mut App| {
+            scanner.recent_window_ms = app.requested_window();
+            app.apply_snapshot(if app.demo { demo::snapshot() } else { scanner.scan() });
         };
+        refresh(&mut app);
         if env("WHOSUP_RECENT").is_some() {
             app.cycle_history();
-            app.refresh();
+            refresh(&mut app);
         }
         app.hide_finished = env("WHOSUP_HIDE").is_some();
         app.rebuild_rows();
@@ -1508,7 +1515,7 @@ mod render_test {
         }
         if env("WHOSUP_VIEW").as_deref() == Some("usage") {
             app.set_view(View::Usage);
-            app.refresh();
+            refresh(&mut app);
         }
         if env("WHOSUP_GROUP").is_some() {
             app.group = true;
@@ -1902,7 +1909,7 @@ mod screenshots {
         flash(&mut app, "Closed port 4321 (ended pid 50977)");
         shoot(&mut app, 14);
         app.set_view(View::Usage);
-        app.refresh();
+        app.apply_snapshot(demo::snapshot());
         app.flash = None;
         shoot(&mut app, 26);
         // 6. the light theme
@@ -2016,7 +2023,7 @@ mod history_tests {
         for days in [30, 90, 7] {
             app.usage_days = days;
             assert_eq!(app.requested_window(), days * day);
-            app.refresh();
+            app.apply_snapshot(demo::snapshot());
             assert_eq!(app.usage.as_ref().unwrap().range_days, days);
         }
         app.set_view(View::Sessions);

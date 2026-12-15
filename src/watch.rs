@@ -22,7 +22,7 @@ pub fn running() -> bool {
         .is_some_and(|pid| pid != std::process::id() && alive(pid))
 }
 
-pub fn run(mut app: App) -> std::io::Result<()> {
+pub fn run(mut app: App, mut scanner: crate::Scanner) -> std::io::Result<()> {
     if running() {
         eprintln!("whosup is already watching (pid {})", fs::read_to_string(pid_file()).unwrap_or_default().trim());
         std::process::exit(1);
@@ -33,7 +33,7 @@ pub fn run(mut app: App) -> std::io::Result<()> {
     let every = Duration::from_millis(app.settings.refresh_ms.max(1000));
     eprintln!("whosup: watching for sessions that need you (every {}s)", every.as_secs());
     loop {
-        app.refresh();
+        app.apply_snapshot(scanner.scan_with_ports(false));
         std::thread::sleep(every);
     }
 }
