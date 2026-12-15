@@ -328,11 +328,6 @@ impl App {
     pub fn cycle_history(&mut self) {
         self.history = self.history.next();
         self.show_recent = self.history != History::Live;
-        self.scanner.recent_window_ms = match self.history {
-            History::Live | History::Recent => self.base_window_ms,
-            History::Week => self.base_window_ms.max(7 * 24 * 3_600_000),
-            History::All => i64::MAX / 4,
-        };
         if self.history == History::All {
             self.flash("Loading all history…", false);
         }
@@ -764,24 +759,34 @@ impl App {
         a
     }
 
+    fn requested_window(&self) -> i64 {
+        let history = match self.history {
+            History::Live | History::Recent => self.base_window_ms,
+            History::Week => self.base_window_ms.max(7 * 24 * 3_600_000),
+            History::All => i64::MAX / 4,
+        };
+        if self.view == View::Usage {
+            history.max(self.usage_days * 24 * 3_600_000)
+        } else {
+            history
+        }
+    }
+
     fn refresh(&mut self) {
         if let Some(v) = self.convo.as_mut() {
             v.reload_if_changed();
         }
-        if self.view == View::Usage && !self.demo {
-            self.build_usage();
-        }
         if self.demo {
             self.snap = demo::snapshot();
-            if self.view == View::Usage {
-                self.build_usage();
-            }
-            self.rebuild_rows();
-            return;
+        } else {
+            self.scanner.recent_window_ms = self.requested_window();
+            self.snap = self.scanner.scan_with_ports(!self.watching);
+            self.remember_hosts();
+            self.notify_changes();
         }
-        self.snap = self.scanner.scan_with_ports(!self.watching);
-        self.remember_hosts();
-        self.notify_changes();
+        if self.view == View::Usage {
+            self.build_usage();
+        }
         if !self.watching {
             self.rebuild_rows();
         }
@@ -848,11 +853,6 @@ impl App {
 
     /// Recompute the Usage report (loading enough history to cover its range).
     fn build_usage(&mut self) {
-        let need = self.usage_days * 24 * 3_600_000;
-        if self.scanner.recent_window_ms < need && !self.demo {
-            self.scanner.recent_window_ms = need;
-            self.snap = self.scanner.scan();
-        }
         let roots: std::collections::HashMap<String, String> = self
             .snap
             .sessions
@@ -874,6 +874,9 @@ impl App {
     fn set_view(&mut self, v: View) {
         if v == self.view {
             return;
+        }
+        if self.view == View::Usage {
+            self.refresh_soon = true;
         }
         self.saved_sel[self.view as usize] = self.selected_key.take();
         self.view = v;
@@ -2006,17 +2009,32 @@ mod history_tests {
     use super::*;
 
     #[test]
+    fn usage_window_is_temporary_and_follows_the_selected_range() {
+        let day = 24 * 3_600_000;
+        let mut app = App::new_demo(Scanner::new(PathBuf::from("/nonexistent"), day));
+        app.set_view(View::Usage);
+        for days in [30, 90, 7] {
+            app.usage_days = days;
+            assert_eq!(app.requested_window(), days * day);
+            app.refresh();
+            assert_eq!(app.usage.as_ref().unwrap().range_days, days);
+        }
+        app.set_view(View::Sessions);
+        assert_eq!(app.requested_window(), day);
+    }
+
+    #[test]
     fn a_cycles_through_history() {
         let mut app = App::new_demo(Scanner::new(PathBuf::from("/nonexistent"), 24 * 3_600_000));
         assert_eq!(app.history, History::Live);
         app.cycle_history();
-        assert_eq!((app.history, app.scanner.recent_window_ms), (History::Recent, 24 * 3_600_000));
+        assert_eq!((app.history, app.requested_window()), (History::Recent, 24 * 3_600_000));
         assert_eq!(app.history.label(app.scanner_window()), "24h");
         app.cycle_history();
-        assert_eq!((app.history, app.scanner.recent_window_ms), (History::Week, 7 * 24 * 3_600_000));
+        assert_eq!((app.history, app.requested_window()), (History::Week, 7 * 24 * 3_600_000));
         app.cycle_history();
         assert_eq!(app.history, History::All);
-        assert!(app.scanner.recent_window_ms > 100 * 365 * 24 * 3_600_000);
+        assert!(app.requested_window() > 100 * 365 * 24 * 3_600_000);
         app.cycle_history();
         assert_eq!(app.history, History::Live);
         assert!(!app.show_recent);
