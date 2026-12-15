@@ -779,10 +779,12 @@ impl App {
             self.rebuild_rows();
             return;
         }
-        self.snap = self.scanner.scan();
+        self.snap = self.scanner.scan_with_ports(!self.watching);
         self.remember_hosts();
         self.notify_changes();
-        self.rebuild_rows();
+        if !self.watching {
+            self.rebuild_rows();
+        }
     }
 
     /// Remember the app each live session runs in, so it can be resumed there once closed.

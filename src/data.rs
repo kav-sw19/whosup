@@ -1483,6 +1483,10 @@ impl Scanner {
     }
 
     pub fn scan(&mut self) -> Snapshot {
+        self.scan_with_ports(true)
+    }
+
+    pub fn scan_with_ports(&mut self, include_ports: bool) -> Snapshot {
         let now = now_ms();
         let mut procs = self.agent_processes();
         // servers (Codex's editor extension) host many threads; they are handled like the app
@@ -1703,7 +1707,7 @@ impl Scanner {
         }
 
         // 5. listening ports, linked to the agent session that started them
-        let mut ports = crate::ports::scan(&self.sys);
+        let mut ports = if include_ports { crate::ports::scan(&self.sys) } else { Vec::new() };
         for port in ports.iter_mut() {
             let line = crate::ports::lineage(&self.sys, port.proc.pid);
             let by_session = sessions
