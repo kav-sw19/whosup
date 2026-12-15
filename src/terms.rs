@@ -100,6 +100,10 @@ pub(crate) fn ps_rows() -> Vec<PsRow> {
     rows
 }
 
+pub fn still_foreground(pid: u32, tty: &str) -> bool {
+    ps_rows().iter().any(|r| r.pid == pid && r.tty == tty && r.pgid == r.tpgid)
+}
+
 fn base(s: &str) -> String {
     Path::new(s.trim_start_matches('-')).file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_else(|| s.to_string())
 }

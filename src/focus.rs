@@ -136,9 +136,43 @@ return "missing""#,
     Ok(format!("Pressed Esc in {}", tty.trim_start_matches("tty")))
 }
 
-/// End a process politely (SIGTERM) and report whether it's gone after a moment.
-pub fn terminate(pid: u32) -> Result<String, String> {
-    let ok = std::process::Command::new("kill").args(["-TERM", &pid.to_string()]).status().map_err(|e| e.to_string())?;
+/// Captured when the confirmation opens, not from a later selection.
+#[derive(Clone, Copy, Debug)]
+pub struct ProcessTarget {
+    pub pid: u32,
+    pub start_ms: i64,
+}
+
+impl ProcessTarget {
+    fn current_start(pid: u32) -> Option<i64> {
+        let mut sys = sysinfo::System::new();
+        let id = sysinfo::Pid::from_u32(pid);
+        sys.refresh_processes_specifics(sysinfo::ProcessesToUpdate::Some(&[id]), true, sysinfo::ProcessRefreshKind::nothing());
+        sys.process(id).map(|p| p.start_time() as i64 * 1000)
+    }
+
+    pub fn verify(self) -> Result<(), String> {
+        if self.pid <= 1 || self.start_ms <= 0 || Self::current_start(self.pid) != Some(self.start_ms) {
+            return Err(format!("Cannot confirm identity of pid {}; refresh and try again", self.pid));
+        }
+        Ok(())
+    }
+
+    pub fn interrupt(self, tty: &str, app: &str) -> Result<String, String> {
+        if !crate::terms::still_foreground(self.pid, tty) {
+            return Err("Session is no longer in the foreground".into());
+        }
+        self.verify()?;
+        send_escape(tty, app)
+    }
+}
+
+/// Recheck immediately before signalling, then wait for the original process to exit.
+pub fn terminate(target: ProcessTarget, force: bool) -> Result<String, String> {
+    let pid = target.pid;
+    let signal = if force { "-KILL" } else { "-TERM" };
+    target.verify()?;
+    let ok = std::process::Command::new("kill").args([signal, &pid.to_string()]).status().map_err(|e| e.to_string())?;
     if !ok.success() {
         return Err(format!("Couldn't stop pid {pid}"));
     }
@@ -267,7 +301,13 @@ mod tests {
     fn terminate_ends_a_process() {
         let mut child = std::process::Command::new("/bin/sleep").arg("30").spawn().unwrap();
         let pid = child.id();
-        assert_eq!(super::terminate(pid), Ok(format!("Ended pid {pid}")));
+        let start_ms = super::ProcessTarget::current_start(pid).unwrap();
+        let target = super::ProcessTarget { pid, start_ms };
+        for invalid in [0, start_ms + 1000] {
+            assert!(super::terminate(super::ProcessTarget { start_ms: invalid, ..target }, false).is_err());
+            assert!(child.try_wait().unwrap().is_none());
+        }
+        assert_eq!(super::terminate(target, false), Ok(format!("Ended pid {pid}")));
         child.wait().ok();
     }
 }

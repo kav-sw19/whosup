@@ -154,16 +154,16 @@ pub fn lineage(sys: &System, pid: u32) -> Vec<u32> {
 }
 
 /// Close a port by ending the process that holds it: SIGTERM and wait, or SIGKILL when forced.
-pub fn close(pid: u32, port: u16, force: bool) -> Result<String, String> {
-    if !force {
-        return crate::focus::terminate(pid).map(|_| format!("Closed port {port} (ended pid {pid})"));
+pub fn close(target: crate::focus::ProcessTarget, port: u16, force: bool) -> Result<String, String> {
+    let pid = target.pid;
+    let out = Command::new("lsof")
+        .args(["-nP", "-a", "-p", &pid.to_string(), "-iTCP", "-sTCP:LISTEN", "-F", "pcn"])
+        .output()
+        .map_err(|e| e.to_string())?;
+    if !parse_lsof(&String::from_utf8_lossy(&out.stdout)).iter().any(|l| l.pid == pid && l.port == port) {
+        return Err(format!("Cannot confirm pid {pid} still owns port {port}"));
     }
-    let ok = Command::new("kill").args(["-KILL", &pid.to_string()]).status().map_err(|e| e.to_string())?;
-    if ok.success() {
-        Ok(format!("Closed port {port} (killed pid {pid})"))
-    } else {
-        Err(format!("Couldn't kill pid {pid}"))
-    }
+    crate::focus::terminate(target, force).map(|_| format!("Closed port {port} (ended pid {pid})"))
 }
 
 #[cfg(test)]
@@ -198,7 +198,10 @@ mod tests {
         let p = scan(&sys).into_iter().find(|p| p.port == 18765).expect("port listed");
         assert_eq!(p.proc.pid, child.id());
         assert!(!p.exposed());
-        let msg = close(p.proc.pid, p.port, false).unwrap();
+        let target = crate::focus::ProcessTarget { pid: p.proc.pid, start_ms: p.proc.start_ms };
+        assert!(close(target, 18766, true).is_err());
+        assert!(child.try_wait().unwrap().is_none());
+        let msg = close(target, p.port, false).unwrap();
         println!("{msg}");
         let _ = child.wait();
         assert!(scan(&System::new_all()).iter().all(|p| p.port != 18765));

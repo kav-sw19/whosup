@@ -867,7 +867,8 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
         f.render_widget(Line::from(spans), area);
         return;
     }
-    if let Some((pid, title, tty, _)) = &app.stopping {
+    if let Some((target, title, tty, _)) = &app.stopping {
+        let pid = target.pid;
         let p = pal();
         let mut spans = vec![
             Span::styled(" stop ", Style::new().fg(p.on_accent).bg(p.red).bold()),
@@ -884,7 +885,8 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
         f.render_widget(Line::from(spans), area);
         return;
     }
-    if let Some((pid, port, name)) = &app.closing {
+    if let Some((target, port, name)) = &app.closing {
+        let pid = target.pid;
         let p = pal();
         let spans = vec![
             Span::styled(" close ", Style::new().fg(p.on_accent).bg(p.red).bold()),

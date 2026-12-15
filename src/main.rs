@@ -225,9 +225,9 @@ pub struct App {
     /// asking which agent to start (`N`): the folder, and where it would open
     pub starting: Option<(String, Option<String>, Vec<(char, providers::Tool, &'static str)>)>,
     /// asking how to stop a session (`x`): its pid, title, tty and terminal app
-    pub stopping: Option<(u32, String, Option<String>, String)>,
+    pub stopping: Option<(focus::ProcessTarget, String, Option<String>, String)>,
     /// asking how to close a port (`x` in Ports): pid, port, process name
-    pub closing: Option<(u32, u16, String)>,
+    pub closing: Option<(focus::ProcessTarget, u16, String)>,
     /// search text (`/`); every word must match
     pub query: String,
     /// typing into the search box
@@ -462,12 +462,12 @@ impl App {
             .and_then(|t| self.snap.terminals.iter().find(|x| &x.tty == t))
             .map(|t| t.app.clone())
             .unwrap_or_default();
-        self.stopping = Some((p.pid, s.title(), s.tty.clone(), app));
+        self.stopping = Some((focus::ProcessTarget { pid: p.pid, start_ms: p.start_ms }, s.title(), s.tty.clone(), app));
     }
 
     /// The answer to `x`: `i` interrupt the turn (Esc), `k` end the session.
     fn stop(&mut self, how: char) {
-        let Some((pid, title, tty, app)) = self.stopping.take() else { return };
+        let Some((target, title, tty, app)) = self.stopping.take() else { return };
         if self.demo {
             return self.flash("Demo: nothing was stopped", false);
         }
@@ -476,14 +476,14 @@ impl App {
             ('i', Some(tty)) => {
                 self.flash("Pressing Esc…", false);
                 std::thread::spawn(move || {
-                    let _ = tx.send(focus::send_escape(&tty, &app));
+                    let _ = tx.send(target.interrupt(&tty, &app));
                 });
             }
             ('i', None) => self.flash("This session has no terminal to press Esc in", true),
             ('k', _) => {
                 self.flash(format!("Ending “{}”…", ui::one_line(&title, 40)), false);
                 std::thread::spawn(move || {
-                    let _ = tx.send(focus::terminate(pid));
+                    let _ = tx.send(focus::terminate(target, false));
                 });
             }
             _ => self.flash("Left it running", false),
@@ -497,12 +497,12 @@ impl App {
         if p.proc.pid == std::process::id() {
             return self.flash("That's whosup itself", true);
         }
-        self.closing = Some((p.proc.pid, p.port, p.proc.name.clone()));
+        self.closing = Some((focus::ProcessTarget { pid: p.proc.pid, start_ms: p.proc.start_ms }, p.port, p.proc.name.clone()));
     }
 
     /// The answer to `x` in Ports: `k` end the process (SIGTERM), `9` kill it.
     fn close_port(&mut self, how: char) {
-        let Some((pid, port, name)) = self.closing.take() else { return };
+        let Some((target, port, name)) = self.closing.take() else { return };
         let force = match how {
             'k' => false,
             '9' => true,
@@ -514,7 +514,7 @@ impl App {
         self.flash(format!("Closing port {port} ({name})…"), false);
         let tx = self.focus_tx.clone();
         std::thread::spawn(move || {
-            let _ = tx.send(ports::close(pid, port, force));
+            let _ = tx.send(ports::close(target, port, force));
         });
         self.refresh_soon = true;
     }
