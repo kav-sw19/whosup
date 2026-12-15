@@ -295,9 +295,9 @@ whosup finds agents by their process, so it sees them wherever they run:
 2. **Read transcripts.** It reads the JSONL transcripts each agent writes, and each format is mapped
    onto one common summary: title, model, turns, tool calls, tokens and the last thing that happened.
    Files are read incrementally from where the last read stopped.
-3. **Match processes to sessions.** A running process is matched to a transcript from the same agent
-   in the same folder, first by start time, then by the most recently written file. This also covers
-   resumed sessions.
+3. **Match processes to sessions.** Explicit resume IDs and paths come first. Otherwise whosup
+   compares start times in the same folder, then considers recently written transcripts. If two
+   matches are equally likely it shows the process separately rather than guessing.
 4. **Find terminals.** `ps` gives every tty and its foreground process group; walking each tty's
    parent processes finds the app that owns it.
 5. **Find ports.** `lsof` lists the TCP ports your processes listen on; walking each process's

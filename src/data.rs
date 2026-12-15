@@ -605,8 +605,8 @@ pub struct Scanner {
     /// Codex thread titles from `session_index.jsonl` (id -> name), reloaded when it changes
     codex_titles: HashMap<String, String>,
     codex_index_mtime: i64,
-    /// pid -> session key for processes already tied to a session, kept while the pid lives
-    pinned: HashMap<u32, String>,
+    /// Only explicit matches survive refreshes. A reused PID is not the same process.
+    pinned: HashMap<(u32, i64), String>,
     pub opencode_db: PathBuf,
     pub gemini_dir: PathBuf,
     /// more folders to look in for aider histories and Gemini project hashes
@@ -624,6 +624,115 @@ struct PendingResume {
     tool: String,
     cwd: String,
     at: i64,
+}
+
+/// Only accept a pair if each side uniquely prefers the other. A recent write
+/// suggests a resume, but write order cannot distinguish two simultaneous chats.
+fn match_sessions(
+    mut procs: Vec<ProcInfo>,
+    sessions: &mut [Session],
+    pinned: &mut HashMap<(u32, i64), String>,
+    pending: &mut Vec<PendingResume>,
+) -> Vec<ProcInfo> {
+    #[derive(Default, Clone)]
+    struct Best(Option<(u64, usize)>, bool);
+    impl Best {
+        fn offer(&mut self, score: u64, index: usize) {
+            match self.0 {
+                Some((best, _)) if best < score => {}
+                Some((best, _)) if best == score => self.1 = true,
+                _ => *self = Self(Some((score, index)), false),
+            }
+        }
+        fn unique(&self) -> Option<(u64, usize)> {
+            self.0.filter(|_| !self.1)
+        }
+    }
+
+    loop {
+        let mut by_proc = vec![Best::default(); procs.len()];
+        let mut by_session = vec![Best::default(); sessions.len()];
+        for (i, p) in procs.iter().enumerate() {
+            let pin = pinned.get(&(p.pid, p.start_ms));
+            for (j, s) in sessions.iter().enumerate() {
+                if s.proc.is_some() || p.tool != s.tool || s.t.parent_thread.is_some() {
+                    continue;
+                }
+                let score = if let Some(id) = &p.resume_id {
+                    if id.is_empty() || (s.t.id != *id && s.path != std::path::Path::new(id)) {
+                        continue;
+                    }
+                    0
+                } else if let Some(key) = pin {
+                    if *key != s.key { continue; }
+                    1
+                } else if p.cwd.is_empty() || p.cwd != s.t.cwd {
+                    continue;
+                } else if pending.iter().any(|r| r.key == s.key && r.tool == p.tool.label() && r.cwd == p.cwd && p.start_ms >= r.at - 3_000) {
+                    2
+                } else if let Some(delta) = s.t.started.map(|t| t.abs_diff(p.start_ms)).filter(|d| *d <= 15_000) {
+                    3 + delta
+                } else if s.mtime >= p.start_ms - 5_000 {
+                    u64::MAX
+                } else {
+                    continue;
+                };
+                by_proc[i].offer(score, j);
+                by_session[j].offer(score, i);
+            }
+        }
+        let before = procs.len();
+        procs = procs.into_iter().enumerate().filter_map(|(i, p)| {
+            let Some((score, j)) = by_proc[i].unique() else { return Some(p) };
+            if by_session[j].unique() != Some((score, i)) {
+                return Some(p);
+            }
+            let s = &mut sessions[j];
+            if score <= 2 {
+                pinned.insert((p.pid, p.start_ms), s.key.clone());
+                pending.retain(|r| r.key != s.key);
+            }
+            s.proc = Some(p);
+            None
+        }).collect();
+        if procs.is_empty() || procs.len() == before {
+            return procs;
+        }
+    }
+}
+
+#[cfg(test)]
+mod matching_tests {
+    use super::*;
+
+    #[test]
+    fn same_folder_prefers_nearest_start_and_refuses_ambiguous_resumes() {
+        let mut s = crate::demo::snapshot().sessions.remove(0);
+        let mut p = s.proc.take().unwrap();
+        p.start_ms = 100_000;
+        s.t.started = Some(p.start_ms);
+        s.mtime = 110_000;
+        let mut other = s.clone();
+        other.key.push('2');
+        other.t.started = Some(105_000);
+        other.mtime += 1;
+        let mut q = p.clone();
+        q.pid += 1;
+        q.start_ms = 105_000;
+        let mut sessions = [other, s];
+        let mut pins = HashMap::new();
+        assert!(match_sessions(vec![p.clone(), q.clone()], &mut sessions, &mut pins, &mut vec![]).is_empty());
+        assert_eq!(sessions[1].proc.take().unwrap().pid, p.pid);
+        assert_eq!(sessions[0].proc.take().unwrap().pid, q.pid);
+        for session in &mut sessions { session.t.started = None; }
+        assert_eq!(match_sessions(vec![p.clone(), q], &mut sessions, &mut pins, &mut vec![]).len(), 2);
+        pins.insert((p.pid, p.start_ms - 1000), sessions[1].key.clone());
+        assert_eq!(match_sessions(vec![p.clone()], &mut sessions, &mut pins, &mut vec![]).len(), 1);
+        sessions[0].t.id = "exact".into();
+        p.resume_id = Some("exact".into());
+        assert!(match_sessions(vec![p], &mut sessions, &mut pins, &mut vec![]).is_empty());
+        assert!(sessions[0].proc.is_some());
+    }
 }
 
 fn pending_file() -> PathBuf {
@@ -958,9 +1067,13 @@ impl Scanner {
             let args: Vec<String> = p.cmd().iter().map(|a| a.to_string_lossy().to_string()).collect();
             let resume_id = args
                 .windows(2)
-                .find(|w| matches!(w[0].as_str(), "--resume" | "-r" | "resume" | "--session"))
+                .find(|w| {
+                    matches!(w[0].as_str(), "--resume" | "-r" | "--session")
+                        || (*tool == Tool::Codex && w[0] == "resume")
+                        || (*tool == Tool::Opencode && w[0] == "-s")
+                })
                 .map(|w| w[1].clone())
-                .filter(|v| !v.starts_with('-'));
+                .filter(|v| !v.starts_with('-') && !(*tool == Tool::Gemini && v == "latest"));
             out.push(ProcInfo {
                 resume_id,
                 tool: *tool,
@@ -1385,18 +1498,24 @@ impl Scanner {
         let mut keep = HashSet::new();
         let mut sessions: Vec<Session> = Vec::new();
         // sessions being resumed or already tied to a process load even if they're old
-        let wanted: HashSet<String> = fs::read_to_string(pending_file())
-            .ok()
-            .and_then(|t| serde_json::from_str::<Vec<PendingResume>>(&t).ok())
-            .unwrap_or_default()
-            .into_iter()
-            .map(|p| p.key)
+        let alive: HashSet<_> = procs.iter().map(|p| (p.pid, p.start_ms)).collect();
+        self.pinned.retain(|id, _| alive.contains(id));
+        let mut pending: Vec<PendingResume> =
+            fs::read_to_string(pending_file()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+        let pending_before = pending.len();
+        pending.retain(|p| now - p.at < 120_000);
+        let wanted: HashSet<String> = pending.iter()
+            .map(|p| p.key.clone())
             .chain(self.pinned.values().cloned())
             .collect();
         for (p, tool) in self.transcript_files() {
             let mt = mtime_ms(&p);
             let near_proc = procs.iter().any(|pr| pr.tool == tool && mt >= pr.start_ms - 5_000);
-            let is_wanted = wanted.contains(&format!("s:{}", p.display()));
+            let is_wanted = wanted.contains(&format!("s:{}", p.display())) || procs.iter().any(|pr| {
+                pr.tool == tool && pr.resume_id.as_ref().is_some_and(|id| {
+                    !id.is_empty() && (p == std::path::Path::new(id) || p.file_stem().is_some_and(|name| name.to_string_lossy().ends_with(id)))
+                })
+            });
             if now - mt > self.recent_window_ms && !near_proc && !is_wanted {
                 continue;
             }
@@ -1430,76 +1549,10 @@ impl Scanner {
         // Gemini CLI and aider, keyed by folders we know about
         self.load_gemini_and_aider(now, &procs, &mut sessions);
 
-        // 2. match processes to sessions of the same agent: exact start-time match first,
-        //    then the most recently written transcript in the same cwd
-        let mut taken: HashSet<usize> = HashSet::new();
-        let mut orphans = Vec::new();
-
-        // first, processes we can name exactly: already pinned, a session id on the command
-        // line, or a resume whosup just launched
-        let alive: HashSet<u32> = procs.iter().map(|p| p.pid).collect();
-        self.pinned.retain(|pid, _| alive.contains(pid));
-        let mut pending: Vec<PendingResume> =
-            fs::read_to_string(pending_file()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
-        let pending_before = pending.len();
-        pending.retain(|p| now - p.at < 120_000);
-        let mut rest = Vec::new();
-        for pr in procs.drain(..) {
-            let by_pin = self.pinned.get(&pr.pid).cloned();
-            let by_arg = pr.resume_id.as_ref().and_then(|id| {
-                sessions
-                    .iter()
-                    .find(|s| s.tool == pr.tool && !id.is_empty() && (s.t.id == *id || s.key.contains(id.as_str())))
-                    .map(|s| s.key.clone())
-            });
-            let by_pending = pending
-                .iter()
-                .position(|p| p.tool == pr.tool.label() && p.cwd == pr.cwd && pr.start_ms >= p.at - 3_000)
-                .map(|i| pending.remove(i).key);
-            let idx = by_pin
-                .or(by_arg)
-                .or(by_pending)
-                .and_then(|k| sessions.iter().position(|s| s.key == k))
-                .filter(|i| !taken.contains(i));
-            match idx {
-                Some(i) => {
-                    taken.insert(i);
-                    self.pinned.insert(pr.pid, sessions[i].key.clone());
-                    sessions[i].proc = Some(pr);
-                }
-                None => rest.push(pr),
-            }
-        }
-        procs = rest;
+        // 2. Match explicit resumes before relying on folder and timing.
+        let orphans = match_sessions(procs, &mut sessions, &mut self.pinned, &mut pending);
         if pending.len() != pending_before {
             let _ = fs::write(pending_file(), serde_json::to_string(&pending).unwrap_or_else(|_| "[]".into()));
-        }
-
-        for pass in 0..2 {
-            let mut rest = Vec::new();
-            for pr in procs.drain(..) {
-                let best = sessions
-                    .iter()
-                    .enumerate()
-                    .filter(|(i, s)| !taken.contains(i) && s.tool == pr.tool && s.t.cwd == pr.cwd)
-                    .filter(|(_, s)| match pass {
-                        0 => s.t.started.map(|st| (st - pr.start_ms).abs() <= 15_000).unwrap_or(false),
-                        _ => s.mtime >= pr.start_ms - 5_000,
-                    })
-                    .max_by_key(|(_, s)| s.mtime)
-                    .map(|(i, _)| i);
-                match best {
-                    Some(i) => {
-                        taken.insert(i);
-                        sessions[i].proc = Some(pr);
-                    }
-                    None => rest.push(pr),
-                }
-            }
-            procs = rest;
-            if pass == 1 {
-                orphans = std::mem::take(&mut procs);
-            }
         }
         // sessions nobody has typed into, unless something is attached to them
         sessions.retain(|s| s.proc.is_some() || s.t.user_msgs > 0 || s.t.name.is_some());
